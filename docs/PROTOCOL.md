@@ -74,6 +74,23 @@ Access needs `/etc/udev/rules.d/70-racer-usb-display.rules` (installed).
 EDID: maker `RAC`, product 0x0038, name `S700`, modes **1920x1080@60** (preferred), 1600x896@60, 1280x720@60.
 Both screens report identical EDID and device ID, so the USB port path is the only way to tell them apart.
 
+## S780pro (triple screen, 2026-12-16, `probe.py`)
+Three screens behind one internal USB 2.0 hub (`1a40:0101`), each its own `34c7:2114` device
+with serial `888888888`. Same frame protocol: `racerd` drives all three unchanged apart from the
+evdi pixel limit.
+
+| Request | Result |
+|---|---|
+| GetStatus 0x40 | `00` (1 byte) |
+| GetDeviceID 0x50 | differs per screen (`5c470000`, `2c000000`, `70120000`), unlike the S700 |
+| GetProductType 0x51 | `02` (answers; the S700 stalls) |
+| GetFeatures 0x52 | `01` on one screen, `00` on the others |
+| GetEDID 0x41 | size 256, EDID 1.3, maker `RAC`, product 0x0038, name `S780pro` |
+
+Modes: **1920x1200@60** (preferred), 1600x1000@60, 1280x800@60. All three EDIDs are identical.
+All three panels share one USB 2.0 link (about 35-40 MB/s), so heavy motion on several screens
+at once is slower than on the S700's two screens.
+
 ## Tile encoding (decoded 2026-12-02, implemented in `racer_encoder.py`)
 - Colour: full-range BT.601 YCbCr (JFIF), **4:4:4**, no subsampling. The driver's converter is libjpeg-turbo's SIMD `rgb_ycc_convert`.
 - Each 32x8 tile = 4 MCUs left to right; each MCU = one 8x8 block each of Y, Cb, Cr.

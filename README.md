@@ -1,12 +1,26 @@
 # racer-usb-display
 
 A Linux driver for RACERTECH **"USB DISP"** screens (USB ID `34c7:2114`), such as the S700
-portable dual-screen laptop extender. The vendor only ships Windows and macOS drivers. This one
+portable dual-screen laptop extender and the S780pro triple-screen extender (sold as the FOQ 14"
+Trip Quad Laptop Monitor Screen Extender). The vendor only ships Windows and macOS drivers. This one
 was written from their protocol, reverse-engineered from those drivers (see
 [docs/PROTOCOL.md](docs/PROTOCOL.md)).
 
 Each screen plugged into the computer becomes a normal monitor. Arrange, rotate, mirror or extend
 it in **Settings → Displays**, the same as any other screen.
+
+> This is a fork of [tougenrip/racer-usb-display](https://github.com/tougenrip/racer-usb-display)
+> that adds support for 1920x1200 panels (S780pro) and an Arch Linux package. See
+> [Changes in this fork](#changes-in-this-fork).
+
+## Tested hardware
+
+| Model | Screens | Native mode | Desktop | Notes |
+|---|---|---|---|---|
+| S700 | 2 | 1920x1080 | GNOME 50, Ubuntu | upstream reference hardware |
+| S780pro (FOQ 14" tri-screen) | 3 | 1920x1200 | KDE Plasma 6 Wayland, CachyOS | all three at native resolution, hotplug works |
+
+All screens report the same USB ID. Check yours with `lsusb -d 34c7:2114`; one line per screen.
 
 ## How it works
 
@@ -35,7 +49,7 @@ MOK key).
 sudo apt install evdi-dkms libevdi-dev libusb-1.0-0-dev libjpeg-turbo8-dev
 make test
 make deb
-sudo apt install ./build/racer-usb-display_1.3.0_amd64.deb
+sudo apt install ./build/racer-usb-display_1.3.1_amd64.deb
 ```
 
 The package enables and starts `racerd`, loads `evdi` (and at every boot), and installs a udev
@@ -43,6 +57,29 @@ rule so the diagnostic tools work without sudo. Remove it with
 `sudo apt remove racer-usb-display`.
 
 Without packaging: `make && sudo make install` (and `sudo make uninstall`).
+
+### Arch Linux (and CachyOS, EndeavourOS, Manjaro)
+
+Requirements: the evdi kernel module and libevdi, from the AUR package `evdi-dkms` (or
+`evdi-dkms-git`), plus the kernel headers for your kernel (for example `linux-headers` or
+`linux-cachyos-headers`). With Secure Boot on, the DKMS module must be signed with a key you
+have enrolled.
+
+```bash
+sudo pacman -S --needed base-devel libusb libjpeg-turbo
+# install evdi-dkms from the AUR with your helper, e.g.: paru -S evdi-dkms
+cd packaging/arch
+makepkg -f                      # builds and runs the encoder self-tests
+sudo pacman -U racer-usb-display-*.pkg.tar.zst
+sudo systemctl enable --now racerd
+```
+
+The screens then appear as `DVI-I-1`, `DVI-I-2`, ... in your display settings (KDE: **System
+Settings → Display & Monitor**). Remove everything with `sudo pacman -Rns racer-usb-display`.
+
+The GNOME extras are installed but stay off until you enable them:
+`systemctl --user enable --now racerd-nightlight` and
+`gnome-extensions enable racer-brightness@racer-usb-display`. On KDE, use `racerctl brightness`.
 
 ## Settings
 
@@ -127,6 +164,15 @@ python3 tools/probe.py           # read status and EDID from each screen (read-o
 | `tests/` | `make test`: encoder self-checks, tiles decoded with libjpeg |
 | `data/`, `packaging/` | systemd unit, udev rule, config, `.deb` metadata |
 | `docs/PROTOCOL.md` | the USB protocol and everything learned about the screen |
+
+## Changes in this fork
+
+- **1920x1200 panels.** `racerd` used to give evdi a fixed 1920x1080 pixel limit, so the
+  S780pro's native 1920x1200 mode was dropped. The limit now comes from the largest detailed
+  timing in each screen's EDID (falling back to 1920x1080).
+- **Arch Linux package** in `packaging/arch/` (PKGBUILD with the encoder self-tests in `check()`).
+- **udev rule** no longer names the Debian-only `plugdev` group; access comes from the
+  `uaccess` tag, which works on any systemd distribution.
 
 ## License
 

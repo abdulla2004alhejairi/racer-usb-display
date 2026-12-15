@@ -4,7 +4,7 @@
 #   make deb        build build/racer-usb-display_<version>_amd64.deb
 #   sudo make install / uninstall   install without packaging (prefix /usr/local)
 
-VERSION  := 1.3.0
+VERSION  := 1.3.1
 CC       ?= gcc
 CFLAGS   ?= -O2 -g -Wall -Wextra
 LDLIBS   := -ljpeg -lusb-1.0 -levdi -lpthread -lm
