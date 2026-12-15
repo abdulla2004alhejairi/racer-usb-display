@@ -1,0 +1,16 @@
+post_install() {
+  udevadm control --reload 2>/dev/null
+  udevadm trigger --subsystem-match=usb --attr-match=idVendor=34c7 2>/dev/null
+  modprobe evdi 2>/dev/null || echo ">>> could not load evdi now; it will load at next boot"
+  echo ">>> Start the driver now and at every boot:  sudo systemctl enable --now racerd"
+}
+post_upgrade() {
+  udevadm control --reload 2>/dev/null
+  systemctl try-restart racerd.service 2>/dev/null
+}
+pre_remove() {
+  systemctl disable --now racerd.service 2>/dev/null || true
+}
+post_remove() {
+  udevadm control --reload 2>/dev/null
+}
