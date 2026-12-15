@@ -654,6 +654,23 @@ static void screen_stop(struct screen *s, int unplugged)
     free(s);
 }
 
+/* Largest mode in the EDID's detailed timing descriptors, for evdi's pixel-area limit.
+ * The S700 tops out at 1920x1080 but the S780pro (and others) report 1920x1200; a fixed
+ * 1920x1080 limit made evdi drop their native mode. Falls back to 1920x1080. */
+static unsigned edid_max_area(const uint8_t *e, int len)
+{
+    unsigned best = 0;
+    for (int i = 0; len >= 128 && i < 4; i++) {
+        const uint8_t *d = e + 54 + 18 * i;
+        if (!d[0] && !d[1])
+            continue; /* display descriptor, not a timing */
+        unsigned w = d[2] | (unsigned)(d[4] & 0xF0) << 4, h = d[5] | (unsigned)(d[7] & 0xF0) << 4;
+        if (w * h > best)
+            best = w * h;
+    }
+    return best ? best : 1920u * 1080u;
+}
+
 static void screen_start(libusb_device *dev)
 {
     int slot = 0;
@@ -710,7 +727,8 @@ static void screen_start(libusb_device *dev)
         screen_stop(s, 0);
         return;
     }
-    evdi_connect2(s->ev, s->edid, (unsigned)s->edid_len, 1920 * 1080, 1920u * 1080u * 60u);
+    unsigned area = edid_max_area(s->edid, s->edid_len);
+    evdi_connect2(s->ev, s->edid, (unsigned)s->edid_len, area, area * 60u);
     evdi_enable_cursor_events(s->ev, true); /* we draw the cursor; see cursor_pass() */
     pthread_create(&s->th, NULL, screen_loop, s);
     char evname[32];
