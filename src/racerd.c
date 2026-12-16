@@ -671,6 +671,16 @@ static unsigned edid_max_area(const uint8_t *e, int len)
     return best ? best : 1920u * 1080u;
 }
 
+/* The device's USB port path as sysfs names it, e.g. "1-11.1": stable across replugs. */
+static void usb_path(libusb_device *dev, char out[32])
+{
+    uint8_t ports[8];
+    int np = libusb_get_port_numbers(dev, ports, sizeof ports), n;
+    n = snprintf(out, 32, "%u-", libusb_get_bus_number(dev));
+    for (int i = 0; i < np && n < 32 - 4; i++)
+        n += snprintf(out + n, 32 - n, i ? ".%u" : "%u", ports[i]);
+}
+
 static void screen_start(libusb_device *dev)
 {
     int slot = 0;
@@ -683,11 +693,7 @@ static void screen_start(libusb_device *dev)
     struct screen *s = calloc(1, sizeof *s);
     s->bright_pending = -1;
     s->dev = libusb_ref_device(dev);
-    uint8_t ports[8];
-    int np = libusb_get_port_numbers(dev, ports, sizeof ports), n;
-    n = snprintf(s->name, sizeof s->name, "%u-", libusb_get_bus_number(dev));
-    for (int i = 0; i < np && n < (int)sizeof s->name - 4; i++)
-        n += snprintf(s->name + n, sizeof s->name - n, i ? ".%u" : "%u", ports[i]);
+    usb_path(dev, s->name);
 
     int rc = libusb_open(dev, &s->usb);
     if (!rc)
@@ -737,19 +743,181 @@ static void screen_start(libusb_device *dev)
            s->evdi_idx);
 }
 
+/* ---- stuck-screen recovery ----
+ * Multi-screen monitors (the FOQ / S780pro triple screen) put their screens behind an internal
+ * USB 2.0 hub (1a40:0101). After the monitor has been powered through its power-only USB-C port
+ * with no computer attached (overnight, say), the screen controllers can be wedged: when a
+ * computer is connected the hub enumerates, but every screen fails with "device descriptor
+ * read/all, error -71" and "unable to enumerate USB device". The power cable keeps the
+ * controllers powered, so replugging the data cable never resets them; cutting the hub port's
+ * power through sysfs (.../<hub>-portN/disable) does. So for HUB_WATCH_S seconds after such a hub
+ * appears, a port that reports a connection (hub GET_PORT_STATUS) but has no USB device for
+ * STUCK_S seconds is power-cycled, at most MAX_PORT_RESETS times. A healthy device enumerates in
+ * well under a second, and a port that is empty or has a working device is never touched. */
+#define HUB_VID 0x1A40
+#define HUB_PID 0x0101
+#define MAX_HUBS 4
+#define HUB_PORTS 8
+#define HUB_WATCH_S 180
+#define STUCK_S 20
+#define MAX_PORT_RESETS 2
+
+struct hub {
+    libusb_device *dev; /* NULL = free slot */
+    char name[32];
+    time_t watch_from;
+    time_t stuck_since[HUB_PORTS + 1]; /* 0 = port fine */
+    int resets[HUB_PORTS + 1];
+};
+static struct hub hubs[MAX_HUBS];
+static pthread_mutex_t hubs_mu = PTHREAD_MUTEX_INITIALIZER; /* main thread vs the control socket */
+static int hub_reset = 1; /* /etc/racerd.conf "hub_reset" */
+
+static time_t now_s(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec;
+}
+
+static void hub_add(libusb_device *dev)
+{
+    pthread_mutex_lock(&hubs_mu);
+    for (int i = 0; i < MAX_HUBS; i++)
+        if (!hubs[i].dev) {
+            memset(&hubs[i], 0, sizeof hubs[i]);
+            hubs[i].dev = libusb_ref_device(dev);
+            usb_path(dev, hubs[i].name);
+            hubs[i].watch_from = now_s();
+            break;
+        }
+    pthread_mutex_unlock(&hubs_mu);
+}
+
+static void hub_remove(libusb_device *dev)
+{
+    pthread_mutex_lock(&hubs_mu);
+    for (int i = 0; i < MAX_HUBS; i++)
+        if (hubs[i].dev == dev) {
+            libusb_unref_device(hubs[i].dev);
+            hubs[i].dev = NULL;
+        }
+    pthread_mutex_unlock(&hubs_mu);
+}
+
+static int write_sysfs(const char *path, const char *val)
+{
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return -1;
+    int bad = fputs(val, f) < 0;
+    return fclose(f) || bad ? -1 : 0;
+}
+
+/* Own thread: the write blocks while the kernel is still retrying the port. */
+static void *port_power_cycle(void *arg)
+{
+    char *disable = arg; /* .../<hub>-portN/disable */
+    if (write_sysfs(disable, "1") || (sleep(1), write_sysfs(disable, "0")))
+        fprintf(stderr, "racerd: %s: %s\n", disable, strerror(errno));
+    free(disable);
+    return NULL;
+}
+
+/* Power-cycles the ports of h that report a connection but have no USB device: once that has
+ * lasted STUCK_S seconds, or at once if force. Returns the ports cycled. Caller holds hubs_mu. */
+static int hub_check(struct hub *h, int force)
+{
+    libusb_device_handle *u;
+    if (libusb_open(h->dev, &u))
+        return 0;
+    time_t now = now_s();
+    int cycled = 0;
+    for (int p = 1; p <= HUB_PORTS; p++) {
+        char port[128], path[160];
+        snprintf(port, sizeof port, "/sys/bus/usb/devices/%s/%s:1.0/%s-port%d", h->name, h->name, h->name, p);
+        if (access(port, F_OK))
+            break; /* no more ports */
+        snprintf(path, sizeof path, "%s/device", port); /* present once a device enumerated */
+        unsigned char st[4];
+        int connected = libusb_control_transfer(u, 0xA3, 0x00 /* GET_STATUS */, 0, (uint16_t)p, st, 4, 500) == 4 &&
+                        (st[0] & 1) /* PORT_CONNECTION */;
+        if (!connected || !access(path, F_OK)) {
+            h->stuck_since[p] = 0;
+            continue;
+        }
+        if (!h->stuck_since[p])
+            h->stuck_since[p] = now;
+        if (!force && now - h->stuck_since[p] < STUCK_S)
+            continue;
+        if (!force && h->resets[p] >= MAX_PORT_RESETS) {
+            if (h->resets[p]++ == MAX_PORT_RESETS) /* say it once */
+                fprintf(stderr, "racerd: hub %s port %d: device still not responding after %d power cycles; "
+                                "unplug all of the monitor's cables for a few seconds\n", h->name, p, MAX_PORT_RESETS);
+            continue;
+        }
+        printf("racerd: hub %s port %d: device connected but not responding, power-cycling the port\n", h->name, p);
+        snprintf(path, sizeof path, "%s/disable", port);
+        pthread_t th;
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        char *arg = strdup(path);
+        if (pthread_create(&th, &a, port_power_cycle, arg))
+            free(arg);
+        pthread_attr_destroy(&a);
+        h->resets[p]++;
+        h->stuck_since[p] = 0;
+        h->watch_from = now; /* keep watching while it re-enumerates */
+        cycled++;
+    }
+    libusb_close(u);
+    return cycled;
+}
+
+/* Main loop, about once a second. */
+static void hubs_poll(void)
+{
+    if (!hub_reset)
+        return;
+    pthread_mutex_lock(&hubs_mu);
+    time_t now = now_s();
+    for (int i = 0; i < MAX_HUBS; i++)
+        if (hubs[i].dev && now - hubs[i].watch_from < HUB_WATCH_S)
+            hub_check(&hubs[i], 0);
+    pthread_mutex_unlock(&hubs_mu);
+}
+
+/* "racerctl reset": cycle stuck ports now, and start the automatic watch over. -1 = no hub. */
+static int hubs_reset_now(void)
+{
+    int cycled = -1;
+    pthread_mutex_lock(&hubs_mu);
+    for (int i = 0; i < MAX_HUBS; i++)
+        if (hubs[i].dev) {
+            memset(hubs[i].resets, 0, sizeof hubs[i].resets);
+            hubs[i].watch_from = now_s();
+            cycled = (cycled < 0 ? 0 : cycled) + hub_check(&hubs[i], 1);
+        }
+    pthread_mutex_unlock(&hubs_mu);
+    return cycled;
+}
+
 /* Hotplug callbacks may not do I/O, so they only queue events for the main thread. */
 #define QMAX 32
 static struct {
     libusb_device *dev;
-    int arrived;
+    int arrived, hub;
 } hpq[QMAX];
 static int hpq_n;
 
+/* u is non-NULL for the hub callback */
 static int LIBUSB_CALL on_hotplug(libusb_context *c, libusb_device *dev, libusb_hotplug_event ev, void *u)
 {
-    (void)c, (void)u;
+    (void)c;
     if (hpq_n < QMAX) {
         hpq[hpq_n].dev = libusb_ref_device(dev);
+        hpq[hpq_n].hub = u != NULL;
         hpq[hpq_n++].arrived = ev == LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED;
     }
     return 0;
@@ -762,6 +930,14 @@ static void handle_hotplug_queue(void)
     pthread_mutex_lock(&screens_mu);
     for (int i = 0; i < hpq_n; i++) {
         libusb_device *dev = hpq[i].dev;
+        if (hpq[i].hub) {
+            if (hpq[i].arrived)
+                hub_add(dev);
+            else
+                hub_remove(dev);
+            libusb_unref_device(dev);
+            continue;
+        }
         int slot = 0;
         while (slot < MAX_SCREENS && !(screens[slot] && screens[slot]->dev == dev))
             slot++;
@@ -783,6 +959,7 @@ static void handle_hotplug_queue(void)
  *   list                      -> "<port> <brightness 0-100 or -1> <connector> <waiting|on|off>"
  *                                per screen, then "end"
  *   set <port|all> <0-100>    -> "ok <screens changed>" or "error <reason>"
+ *   reset                     -> "ok <ports power-cycled>": unstick screens (see hub_check)
  * Open to all local users (like the screen's own buttons); requests are short and bounded. */
 static void connector_name(int card, char out[32])
 {
@@ -807,6 +984,14 @@ static void control_request(int fd, char *req)
     char reply[1024], target[40];
     int n = 0, val;
     req[strcspn(req, "\r\n")] = 0;
+    if (!strcmp(req, "reset")) {
+        int c = hubs_reset_now();
+        n = c < 0 ? snprintf(reply, sizeof reply, "error no multi-screen monitor hub (1a40:0101) connected\n")
+                  : snprintf(reply, sizeof reply, "ok %d\n", c);
+        if (write(fd, reply, (size_t)n) < 0) { /* client went away */
+        }
+        return;
+    }
     pthread_mutex_lock(&screens_mu);
     if (!strcmp(req, "list")) {
         for (int i = 0; i < MAX_SCREENS && n < (int)sizeof reply - 80; i++)
@@ -832,7 +1017,7 @@ static void control_request(int fd, char *req)
         else
             n = snprintf(reply, sizeof reply, "error no screen '%s'\n", target);
     } else
-        n = snprintf(reply, sizeof reply, "error usage: list | set <port|all> <0-100>\n");
+        n = snprintf(reply, sizeof reply, "error usage: list | set <port|all> <0-100> | reset\n");
     pthread_mutex_unlock(&screens_mu);
     if (write(fd, reply, (size_t)n) < 0) { /* client went away: nothing to do */
     }
@@ -897,6 +1082,8 @@ static void load_config(const char *path)
             motion_quality = val;
         else if (!strcmp(key, "night_light"))
             night_light = val;
+        else if (!strcmp(key, "hub_reset"))
+            hub_reset = val;
         else if (!strcmp(key, "stats"))
             verbose = val;
         else
@@ -1011,6 +1198,13 @@ int main(int argc, char **argv)
         fprintf(stderr, "cannot register for USB hotplug events\n");
         return 1;
     }
+    libusb_hotplug_callback_handle hp_hub;
+    if (libusb_hotplug_register_callback(ctx, LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED | LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT,
+                                         LIBUSB_HOTPLUG_ENUMERATE, HUB_VID, HUB_PID, LIBUSB_HOTPLUG_MATCH_ANY,
+                                         on_hotplug, (void *)1, &hp_hub)) {
+        fprintf(stderr, "cannot register for USB hotplug events\n");
+        return 1;
+    }
     pthread_t ctl;
     pthread_create(&ctl, NULL, control_thread, NULL);
     printf("racerd: waiting for screens\n");
@@ -1019,10 +1213,13 @@ int main(int argc, char **argv)
         libusb_handle_events_timeout_completed(ctx, &tv, NULL);
         handle_hotplug_queue();
         static int tick;
-        if (tick++ % 4 == 0) /* about once a second */
+        if (tick++ % 4 == 0) { /* about once a second */
             nightlight_poll();
+            hubs_poll();
+        }
     }
     libusb_hotplug_deregister_callback(ctx, hp);
+    libusb_hotplug_deregister_callback(ctx, hp_hub);
     pthread_join(ctl, NULL);
     pthread_mutex_lock(&screens_mu);
     for (int i = 0; i < MAX_SCREENS; i++)

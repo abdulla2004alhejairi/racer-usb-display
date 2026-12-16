@@ -90,6 +90,7 @@ The GNOME extras are installed but stay off until you enable them:
 | `quality` | 95 | JPEG quality for normal updates (the official drivers use 95) |
 | `motion_quality` | 60 | JPEG quality while much of the screen changes. Lower is smoother, higher is sharper |
 | `night_light` | 1 | follow GNOME's Night Light (`0` = never tint these screens) |
+| `hub_reset` | 1 | power-cycle screens that are plugged in but stuck (see Troubleshooting) |
 | `stats` | 0 | `1` logs frame rate, encode/USB times and data rate per screen every second |
 
 Apply changes with `sudo systemctl restart racerd`.
@@ -115,12 +116,13 @@ only controls the laptop panel, so racer-usb-display adds its own:
   racerctl brightness            # each screen's port, connector and brightness
   racerctl brightness 40         # all screens to 40 %
   racerctl brightness 1-11.1 70  # one screen
+  racerctl reset                 # power-cycle screens that are connected but stuck
   ```
 
 The physical buttons keep working, and both always show the screen's current value.
 
 Both talk to `racerd` through `/run/racerd/control` (one text command per connection:
-`list`, or `set <port|all> <0-100>`). `racerd` also answers standard DDC/CI brightness
+`list`, `set <port|all> <0-100>`, or `reset`). `racerd` also answers standard DDC/CI brightness
 (VCP 0x10) on each screen's I2C bus, so tools that send DDC/CI directly work too. `ddcutil` (and
 desktops built on it, such as KDE) currently won't: it rejects evdi's I2C buses during its own
 detection, before any DDC/CI is sent.
@@ -146,6 +148,15 @@ python3 tools/probe.py           # read status and EDID from each screen (read-o
   apart only by connector name (`DVI-I-1`, `DVI-I-2`). `racerd` keeps each USB port on the same
   evdi device, recorded in `/var/lib/racerd/ports` (`<usb port> evdi.N` per line). To swap them
   for good, swap the two device names in that file and `sudo systemctl restart racerd`.
+- **Screens stay off after the monitor was on its power-only cable (e.g. overnight):** the
+  screen controllers can get stuck while powered with no computer attached. The kernel log
+  (`journalctl -k`) shows `device descriptor read/all, error -71` and `unable to enumerate USB
+  device` for ports of the monitor's internal hub (`1a40:0101`), and replugging the data cable
+  doesn't help because the power cable keeps them powered. `racerd` notices a hub port that has a
+  device connected but not enumerated for 20 s and power-cycles that port (at most twice), so the
+  screens come up on their own about half a minute after connecting. `racerctl reset` does it
+  immediately. Ports that are empty or have a working device are never touched; set
+  `hub_reset = 0` to turn the automatic reset off.
 - **`no evdi device available`:** the evdi module is not loaded: `sudo modprobe evdi`. On Secure
   Boot systems the DKMS module must be signed with an enrolled MOK key.
 - **Night Light not applied:** `systemctl --user status racerd-nightlight` (it starts with
@@ -171,6 +182,8 @@ python3 tools/probe.py           # read status and EDID from each screen (read-o
   S780pro's native 1920x1200 mode was dropped. The limit now comes from the largest detailed
   timing in each screen's EDID (falling back to 1920x1080).
 - **Arch Linux package** in `packaging/arch/` (PKGBUILD with the encoder self-tests in `check()`).
+- **Stuck-screen recovery.** `racerd` power-cycles hub ports whose screen is connected but fails
+  to enumerate (after the monitor sat on its power-only cable), plus `racerctl reset`.
 - **udev rule** no longer names the Debian-only `plugdev` group; access comes from the
   `uaccess` tag, which works on any systemd distribution.
 

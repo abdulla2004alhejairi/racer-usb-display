@@ -1,7 +1,8 @@
 /* racerctl: control RACERTECH USB screens through racerd (no root needed).
  *   racerctl brightness                 show each screen's brightness
  *   racerctl brightness <0-100>         set every screen
- *   racerctl brightness <port> <0-100>  set one screen (port as listed, e.g. 1-11.1) */
+ *   racerctl brightness <port> <0-100>  set one screen (port as listed, e.g. 1-11.1)
+ *   racerctl reset                      power-cycle screens that are plugged in but not responding */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +34,14 @@ static int ask(const char *cmd, int show_list)
     if (!strncmp(buf, "error", 5)) {
         fprintf(stderr, "racerctl: %s", buf + 6);
         return 1;
+    }
+    if (show_list == 2) { /* reset: "ok <ports power-cycled>" */
+        int c = atoi(buf + 3);
+        if (c)
+            printf("power-cycled %d stuck screen%s; they should come up within a few seconds\n", c, c == 1 ? "" : "s");
+        else
+            printf("no stuck screens found (every connected screen answers on USB)\n");
+        return 0;
     }
     if (!show_list)
         return 0;
@@ -71,6 +80,8 @@ static int percent(const char *s)
 int main(int argc, char **argv)
 {
     char cmd[128];
+    if (argc == 2 && !strcmp(argv[1], "reset"))
+        return ask("reset\n", 2);
     if (argc >= 2 && !strcmp(argv[1], "brightness")) {
         if (argc == 2)
             return ask("list\n", 1);
@@ -85,6 +96,8 @@ int main(int argc, char **argv)
     }
     fprintf(stderr, "usage: racerctl brightness                 show each screen's brightness\n"
                     "       racerctl brightness <0-100>         set every screen\n"
-                    "       racerctl brightness <port> <0-100>  set one screen (port as listed)\n");
+                    "       racerctl brightness <port> <0-100>  set one screen (port as listed)\n"
+                    "       racerctl reset                      power-cycle screens that are plugged in\n"
+                    "                                           but not responding\n");
     return 2;
 }
